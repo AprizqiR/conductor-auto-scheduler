@@ -751,6 +751,19 @@ def build_schedule_image(schedule: dict, sunday_date) -> bytes:
 # ==============================================================================
 # ANTARMUKA PENGGUNA STREAMLIT
 # ==============================================================================
+# Paksa tema gelap dari script (tanpa config.toml). Di-bungkus try agar aman di semua versi Streamlit.
+try:
+    for _k, _v in {
+        "theme.base": "dark",
+        "theme.primaryColor": THEME["gold"],
+        "theme.backgroundColor": THEME["bg"],
+        "theme.secondaryBackgroundColor": THEME["panel"],
+        "theme.textColor": THEME["text"],
+    }.items():
+        st._config.set_option(_k, _v)
+except Exception:
+    pass
+
 st.set_page_config(
     page_title="Conductor Auto-Scheduler",
     page_icon="🚂",
@@ -783,18 +796,17 @@ _CSS = Template(
     .stApp [data-testid="stCaptionContainer"] * { color: var(--muted) !important; font-size: 13px; }
     .stApp [data-testid="stWidgetLabel"] p, .stApp label p { color: var(--soft) !important; }
     .stApp input, .stApp textarea { color: var(--text) !important; -webkit-text-fill-color: var(--text) !important; }
-    /* Kolom pilihan & input: latar dan warna teks diset BERSAMA di semua lapisan agar nilai terpilih selalu terbaca */
-    .stApp [data-baseweb="select"] > div,
-    .stApp [data-baseweb="select"] > div > div,
-    .stApp [data-baseweb="select"] div[value],
-    .stApp [data-baseweb="input"],
-    .stApp [data-baseweb="input"] > div,
-    .stApp [data-baseweb="base-input"],
-    .stApp [data-baseweb="base-input"] input {
-        background-color: #0F1B2E !important; color: var(--text) !important; border-color: var(--border) !important;
+    /* Kolom pilihan & input: SEMUA lapisan di dalam widget diberi latar gelap + teks terang */
+    .stApp { color-scheme: dark; }
+    .stApp [data-baseweb="select"], .stApp [data-baseweb="select"] *,
+    .stApp [data-baseweb="input"], .stApp [data-baseweb="input"] *,
+    .stApp [data-baseweb="base-input"], .stApp [data-baseweb="base-input"] *,
+    .stApp [data-baseweb="textarea"], .stApp [data-baseweb="textarea"] *,
+    .stApp [data-testid="stSelectbox"] [role="combobox"], .stApp [data-testid="stSelectbox"] [role="combobox"] * {
+        background-color: #0F1B2E !important; color: #F8FAFC !important;
+        -webkit-text-fill-color: #F8FAFC !important; border-color: var(--border) !important;
     }
-    .stApp [data-baseweb="select"] *, .stApp [data-baseweb="input"] * { color: var(--text) !important; }
-    .stApp [data-baseweb="select"] svg, .stApp [data-baseweb="input"] svg { fill: var(--soft) !important; }
+    .stApp [data-baseweb="select"] svg, .stApp [data-baseweb="input"] svg { fill: var(--soft) !important; background: transparent !important; }
     .stApp [data-baseweb="select"] input::placeholder, .stApp input::placeholder { color: var(--muted) !important; opacity: 1; }
     .stApp [data-testid="stCheckbox"] span { color: var(--text); }
     div[data-baseweb="popover"] ul, div[data-baseweb="popover"] [role="listbox"] { background: #12213A !important; }
