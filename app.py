@@ -1,12 +1,18 @@
+import html
+import inspect
 import io
 import re
+from functools import lru_cache
+from pathlib import Path
+from string import Template
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
 import easyocr
 import numpy as np
 import openpyxl
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 import pandas as pd
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 import streamlit as st
@@ -28,6 +34,47 @@ MIN_CANDIDATE = 0.50   # di bawah ini dianggap tidak ada di database
 RETRY_CONF = 0.70      # OCR dengan keyakinan < ini dibaca ulang (diperbesar)
 
 DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+# Jam keberangkatan: satu sumber untuk UI, WhatsApp, Excel, dan PNG.
+DEPARTURES = {1: ("15:00", "16:00"), 2: ("19:00", "20:00")}
+
+
+def dep_time(n: int, sep: str = "\u2013") -> str:
+    start, end = DEPARTURES[n]
+    return f"{start}{sep}{end}"
+
+
+# Palet tunggal: dipakai CSS Streamlit, poster PNG, dan Excel agar tampilan harmonis.
+THEME = {
+    "bg": "#0B1424",
+    "header": "#16304F",
+    "panel": "#142238",
+    "panel_alt": "#1A2B45",
+    "border": "#2B405D",
+    "border_hi": "#3C5A80",
+    "text": "#F8FAFC",       # teks utama        (kontras >= 15:1)
+    "soft": "#CBD5E1",       # teks sekunder     (kontras >= 9:1)
+    "muted": "#A9B8CC",      # teks tersier      (kontras >= 7:1)
+    "gold": "#F5C451",
+    "gold_deep": "#C99B35",
+    "gold_bg": "#3A2E14",
+    "gold_pill": "#5A4518",
+    "cyan": "#38BDF8",
+    "green": "#34D399",
+    "green_bg": "#0F2F2A",
+    "red": "#FDA4AF",
+    "red_bg": "#3B1C28",
+}
+
+# Aturan di pesan WhatsApp (teks saja). Edit di sini bila kebijakan aliansi berubah.
+WA_RULES = [
+    "Sunday: special assignment (D1 Doom Elite Hunter, D2 Farming King).",
+    "Mon-Wed: from the Technology Donation ranking.",
+    "Thu-Sat: from the Alliance Duel ranking.",
+    "One slot per conductor. No repeats this week.",
+    "Top 6 ranks have priority; ranks 7-14 only replace duplicates.",
+    "Cannot attend? Tell leadership early so a replacement can be arranged.",
+]
 
 _CONFUSE = str.maketrans({"0": "o", "1": "l", "i": "l", "|": "l", "5": "s", "$": "s"})
 _ALLIANCE = re.compile(r"^\s*[\[\(].*[\]\)]")
@@ -216,14 +263,14 @@ def process_uploaded_category(reader, files, expected_kind: str, db_list: list[s
         if detected_kind != expected_kind:
             expected_label = "TECHNOLOGY DONATION" if expected_kind == "donation" else "ALLIANCE DUEL"
             raise ValueError(
-                f"File '{f.name}' terdeteksi sebagai kategori berbeda ('{detected_kind.upper()}'). "
-                f"Kelompok ini seharusnya {expected_label}."
+                f"File '{f.name}' was detected as a different category ('{detected_kind.upper()}'). "
+                f"This group should be {expected_label}."
             )
-        file_logs.append(f"📄 `{f.name}`: **{len(names)}** nama terbaca")
+        file_logs.append(f"`{f.name}`: **{len(names)}** names read")
         combined_raw.extend(names)
 
     if not combined_raw:
-        raise ValueError("Tidak ada nama yang berhasil dibaca dari screenshot yang diunggah.")
+        raise ValueError("No names could be read from the uploaded screenshots.")
 
     entries = []
     for i, raw in enumerate(combined_raw, 1):
@@ -245,7 +292,7 @@ def process_uploaded_category(reader, files, expected_kind: str, db_list: list[s
 def dedup_entries(entries: list[dict]) -> list[dict]:
     """Hapus nama ganda dalam satu kategori tanpa mengubah urutan ranking asli."""
     seen, out = set(), []
-    for idx, e in enumerate(sorted(entries, key=lambda x: x["rank"]), 1):
+    for e in sorted(entries, key=lambda x: x["rank"]):
         k = norm(e["final_name"])
         if k and k not in seen:
             item = dict(e)
@@ -290,10 +337,10 @@ def generate_schedule(donation: list[dict], duel: list[dict], sunday_names: list
             if not name or not k or k in used:
                 audit.append(
                     {
-                        "Kategori": category,
+                        "Category": category,
                         "Rank": e.get("rank"),
-                        "Komandan": name,
-                        "Status": "SKIP — duplikat/kosong",
+                        "Commander": name,
+                        "Status": "SKIPPED - duplicate or empty",
                     }
                 )
                 continue
@@ -301,16 +348,16 @@ def generate_schedule(donation: list[dict], duel: list[dict], sunday_names: list
             used.add(k)
             audit.append(
                 {
-                    "Kategori": category,
+                    "Category": category,
                     "Rank": e.get("rank"),
-                    "Komandan": name,
+                    "Commander": name,
                     "Status": "SELECTED",
                 }
             )
         if len(selected) < 6:
             raise ValueError(
-                f"{category}: hanya {len(selected)} dari 6 slot terisi. "
-                "Tambahkan screenshot ranking hingga rank 14 dan pastikan tersedia cukup nama unik."
+                f"{category}: only {len(selected)} of 6 slots filled. "
+                "Upload ranking screenshots up to rank 14 and make sure enough unique names are available."
             )
         for i, day in enumerate(target_days):
             schedule[day] = (selected[i * 2], selected[i * 2 + 1])
@@ -321,68 +368,96 @@ def generate_schedule(donation: list[dict], duel: list[dict], sunday_names: list
     all_names = [n for pair in schedule.values() for n in pair]
     keys = [key_name(n) for n in all_names]
     if len(keys) != 14 or len(set(keys)) != 14:
-        raise RuntimeError("Validasi akhir gagal: jadwal belum berisi 14 nama unik.")
+        raise RuntimeError("Final validation failed: the schedule does not contain 14 unique names.")
     return schedule, audit
 
 
+
+def _rgb(hex_color: str) -> tuple:
+    h = hex_color.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+# ------------------------------------------------------------------------------
+# PESAN WHATSAPP (TEKS SAJA, TANPA EMOJI)
+# ------------------------------------------------------------------------------
 def build_whatsapp_text(schedule: dict, sunday_date) -> str:
+    """Pesan WhatsApp teks saja. Satu-satunya markup yang dipakai: *tebal*.
+
+    Aturan format:
+    - Judul dan nama hari ditebalkan, nama komandan polos agar mudah disalin.
+    - Satu hari = satu blok 3 baris, dipisah satu baris kosong.
+    - Semua jam dalam WIB, ditulis sekali di header, bukan di tiap baris.
+    - Tanpa emoji, tanpa tabel, tanpa spasi untuk perataan (WhatsApp memakai font proporsional).
+    """
     end_date = sunday_date + timedelta(days=6)
+    fmt = "%d %b %Y"
     lines = [
         "*CONDUCTOR SCHEDULE*",
-        f"{sunday_date.strftime('%d/%m/%Y')} - {end_date.strftime('%d/%m/%Y')}",
+        f"{sunday_date.strftime(fmt)} - {end_date.strftime(fmt)}",
+        "All times are WIB (UTC+7).",
         "",
     ]
     for i, day in enumerate(DAYS):
-        dt_str = (sunday_date + timedelta(days=i)).strftime("%d/%m")
         d1, d2 = schedule[day]
+        day_date = sunday_date + timedelta(days=i)
         lines.extend(
             [
-                f"*{day} ({dt_str})*",
-                "🚨 *DEPARTURE 1 — 15.00–16.00 WIB*",
-                f"👑 {d1}",
-                "🚨 *DEPARTURE 2 — 19.00–20.00 WIB*",
-                f"👑 {d2}",
+                f"*{day.upper()}, {day_date.strftime('%d %b')}*",
+                f"D1 ({dep_time(1, '-')}): {d1}",
+                f"D2 ({dep_time(2, '-')}): {d2}",
+                "",
             ]
         )
-    lines.extend(
-        [
-            "",
-            "*Rules*",
-            "- Sunday: manual special assignments — Doom Elite Hunter & Farming King.",
-            "- Monday–Wednesday: 6 conductors from Technology Donation ranking.",
-            "- Thursday–Saturday: 6 conductors from Alliance Duel ranking.",
-            "- Top 6 are priority; ranks 7–14 are replacements when duplicates occur.",
-            "- Every conductor is assigned once only across all 14 weekly slots.",
-            "",
-            "Good luck and thank you for your participation!",
-        ]
-    )
+    lines.append("*RULES*")
+    lines.extend(f"{n}. {rule}" for n, rule in enumerate(WA_RULES, 1))
+    lines.extend(["", "Thank you for your participation."])
     return "\n".join(lines)
 
 
+# ------------------------------------------------------------------------------
+# EXCEL
+# ------------------------------------------------------------------------------
 def build_excel_bytes(schedule: dict, audit: list[dict], donation_data: list[dict], duel_data: list[dict], sunday_date) -> bytes:
     wb = openpyxl.Workbook()
+    navy = THEME["header"].lstrip("#")
+    thin = Side(style="thin", color="D0D7E2")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_fill = PatternFill(start_color=navy, end_color=navy, fill_type="solid")
+    zebra_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    header_font = Font(name="Calibri", color="FFFFFF", bold=True, size=11)
+    body_font = Font(name="Calibri", color="0F172A", size=11)
+    title_font = Font(name="Calibri", color=navy, bold=True, size=14)
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    left = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-    # Sheet 1: Jadwal Kondektur
+    def autofit(sheet, first_data_row: int, min_w: int = 14, max_w: int = 42):
+        for idx, col in enumerate(sheet.columns, 1):
+            longest = max((len(str(c.value or "")) for c in col if c.row >= first_data_row), default=0)
+            sheet.column_dimensions[get_column_letter(idx)].width = min(max(longest + 4, min_w), max_w)
+
+    # Sheet 1: jadwal
     ws = wb.active
     ws.title = "Conductor Schedule"
-
-    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-    header_font = Font(color="FFFFFF", bold=True, size=11)
-    title_font = Font(bold=True, size=14)
-
     end_date = sunday_date + timedelta(days=6)
-    ws["A1"] = f"CONDUCTOR SCHEDULE ({sunday_date.strftime('%d/%m/%Y')} - {end_date.strftime('%d/%m/%Y')})"
+    headers = [
+        "Day",
+        "Date",
+        "Category Source",
+        f"Departure 1 ({dep_time(1)} WIB)",
+        f"Departure 2 ({dep_time(2)} WIB)",
+    ]
+    ws["A1"] = f"CONDUCTOR SCHEDULE  |  {sunday_date.strftime('%d/%m/%Y')} - {end_date.strftime('%d/%m/%Y')}"
     ws["A1"].font = title_font
-
-    headers = ["Day", "Date", "Category Source", "Departure 1 (15.00–16.00 WIB)", "Departure 2 (19.00–20.00 WIB)"]
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center")
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+    ws.row_dimensions[1].height = 28
     ws.append([])
     ws.append(headers)
     for col_idx in range(1, len(headers) + 1):
         cell = ws.cell(row=3, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.fill, cell.font, cell.alignment, cell.border = header_fill, header_font, center, border
+    ws.row_dimensions[3].height = 24
 
     source_map = {
         "Sunday": "Special Assignment (Manual)",
@@ -393,30 +468,41 @@ def build_excel_bytes(schedule: dict, audit: list[dict], donation_data: list[dic
         "Friday": "Alliance Duel",
         "Saturday": "Alliance Duel",
     }
-
     for i, day in enumerate(DAYS):
         dt_str = (sunday_date + timedelta(days=i)).strftime("%d/%m/%Y")
         d1, d2 = schedule[day]
         ws.append([day, dt_str, source_map[day], d1, d2])
+        r = ws.max_row
+        ws.row_dimensions[r].height = 22
+        for col_idx in range(1, 6):
+            cell = ws.cell(row=r, column=col_idx)
+            cell.font, cell.border = body_font, border
+            cell.alignment = left if col_idx >= 4 else center
+            if i % 2 == 1:
+                cell.fill = zebra_fill
+    autofit(ws, first_data_row=3)
+    ws.freeze_panes = "A4"
 
-    for col in ws.columns:
-        max_len = max(len(str(cell.value or "")) for cell in col)
-        ws.column_dimensions[col[0].column_letter].width = max_len + 5
-
-    # Sheet 2: Audit & Ranking OCR
+    # Sheet 2: audit
     ws_audit = wb.create_sheet(title="Selection Audit")
-    audit_headers = ["Kategori", "Rank", "Komandan", "Status"]
+    audit_headers = ["Category", "Rank", "Commander", "Status"]
     ws_audit.append(audit_headers)
     for col_idx in range(1, len(audit_headers) + 1):
         cell = ws_audit.cell(row=1, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
+        cell.fill, cell.font, cell.alignment, cell.border = header_fill, header_font, center, border
+    ws_audit.row_dimensions[1].height = 24
+    selected_fill = PatternFill(start_color="E7F6EF", end_color="E7F6EF", fill_type="solid")
+    skipped_fill = PatternFill(start_color="FDECEC", end_color="FDECEC", fill_type="solid")
     for row in audit:
-        ws_audit.append([row["Kategori"], row["Rank"], row["Komandan"], row["Status"]])
-
-    for col in ws_audit.columns:
-        max_len = max(len(str(cell.value or "")) for cell in col)
-        ws_audit.column_dimensions[col[0].column_letter].width = max_len + 5
+        ws_audit.append([row["Category"], row["Rank"], row["Commander"], row["Status"]])
+        r = ws_audit.max_row
+        fill = selected_fill if row["Status"] == "SELECTED" else skipped_fill
+        for col_idx in range(1, 5):
+            cell = ws_audit.cell(row=r, column=col_idx)
+            cell.font, cell.border, cell.fill = body_font, border, fill
+            cell.alignment = center if col_idx in (1, 2, 4) else left
+    autofit(ws_audit, first_data_row=1)
+    ws_audit.freeze_panes = "A2"
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -424,24 +510,42 @@ def build_excel_bytes(schedule: dict, audit: list[dict], donation_data: list[dic
     return buf.getvalue()
 
 
+# ------------------------------------------------------------------------------
+# POSTER PNG
+# ------------------------------------------------------------------------------
+# Urutan pencarian font. Letakkan Inter-Regular.ttf / Inter-Bold.ttf di folder "fonts/"
+# di samping script ini agar poster identik dengan UI di semua perangkat.
+_FONT_DIR = Path(__file__).resolve().parent / "fonts"
+_FONT_FILES = {
+    False: [
+        _FONT_DIR / "Inter-Regular.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/Library/Fonts/Arial.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ],
+    True: [
+        _FONT_DIR / "Inter-Bold.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/Library/Fonts/Arial Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ],
+}
+
+
+@lru_cache(maxsize=None)
 def _get_font(size: int, bold: bool = False):
-    """Load a readable TrueType font, with a safe PIL fallback."""
-    candidates = (
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-            "C:/Windows/Fonts/arialbd.ttf",
-        ]
-        if bold
-        else [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-            "C:/Windows/Fonts/arial.ttf",
-        ]
-    )
-    for font_path in candidates:
+    """Muat font TrueType yang terbaca; fallback aman ke font bawaan PIL."""
+    for font_path in _FONT_FILES[bold]:
         try:
-            return ImageFont.truetype(font_path, size=size)
+            return ImageFont.truetype(str(font_path), size=size)
         except OSError:
             continue
     try:
@@ -450,145 +554,202 @@ def _get_font(size: int, bold: bool = False):
         return ImageFont.load_default()
 
 
-def _draw_wrapped_text(draw, text, xy, font, fill, max_width, line_gap=8, max_lines=2):
-    """Draw text with wrapping and ellipsis so long commander names stay inside cards."""
-    x, y = xy
-    words = str(text).split()
-    lines, current = [], ""
-    for word in words:
-        trial = f"{current} {word}".strip()
-        if draw.textbbox((0, 0), trial, font=font)[2] <= max_width:
-            current = trial
-        else:
-            if current:
-                lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
+class _Poster:
+    """Kanvas supersampled (SS x): tepi kartu dan teks halus. Semua koordinat dalam piksel logis."""
 
-    if len(lines) > max_lines:
-        lines = lines[:max_lines]
-        last = lines[-1]
-        while last and draw.textbbox((0, 0), last + "…", font=font)[2] > max_width:
-            last = last[:-1]
-        lines[-1] = last.rstrip() + "…"
+    SS = 2
 
-    line_height = draw.textbbox((0, 0), "Ag", font=font)[3] + line_gap
-    for line in lines:
-        draw.text((x, y), line, font=font, fill=fill)
-        y += line_height
+    def __init__(self, width: int, height: int, bg: tuple):
+        self.w, self.h = width, height
+        self.img = Image.new("RGB", (width * self.SS, height * self.SS), bg)
+        self.d = ImageDraw.Draw(self.img)
+
+    # --- primitif
+    def font(self, size: float, bold: bool = False):
+        return _get_font(int(round(size * self.SS)), bold)
+
+    def width(self, s: str, f) -> float:
+        return self.d.textlength(s, font=f) / self.SS
+
+    def box(self, xy, radius, fill, outline=None, line=0):
+        x1, y1, x2, y2 = (v * self.SS for v in xy)
+        self.d.rounded_rectangle(
+            (x1, y1, x2, y2), radius=radius * self.SS, fill=fill, outline=outline, width=int(line * self.SS)
+        )
+
+    def vline(self, x, y1, y2, color, width=2):
+        self.d.line((x * self.SS, y1 * self.SS, x * self.SS, y2 * self.SS), fill=color, width=int(width * self.SS))
+
+    def text(self, x, y, s, f, fill, align="l"):
+        """Teks dengan titik acuan di tengah vertikal (y) dan kiri/tengah/kanan (x)."""
+        anchor = {"l": "lm", "c": "mm", "r": "rm"}[align]
+        try:
+            self.d.text((x * self.SS, y * self.SS), s, font=f, fill=fill, anchor=anchor)
+        except ValueError:  # font bitmap lama tidak mendukung anchor
+            self.d.text((x * self.SS, y * self.SS), s, font=f, fill=fill)
+
+    # --- komponen
+    def pill(self, x, cy, s, fg, bg, size=20, h=40, pad=18, align="l") -> float:
+        f = self.font(size, True)
+        w = self.width(s, f) + 2 * pad
+        x1 = x if align == "l" else x - w
+        self.box((x1, cy - h / 2, x1 + w, cy + h / 2), h / 2, bg)
+        self.text(x1 + pad, cy, s, f, fg)
+        return w
+
+    def pair(self, x, cy, a, fa, ca, b, fb, cb, gap=16):
+        """Dua teks sebaris (label tebal + keterangan), tanpa tumpang tindih."""
+        self.text(x, cy, a, fa, ca)
+        self.text(x + self.width(a, fa) + gap, cy, b, fb, cb)
+
+    def _wrap(self, s, f, max_w, max_lines):
+        def clip(line):
+            if self.width(line, f) <= max_w:
+                return line
+            while line and self.width(line + "...", f) > max_w:
+                line = line[:-1]
+            return line.rstrip() + "..."
+
+        words, lines, cur = s.split(), [], ""
+        for i, w in enumerate(words):
+            trial = f"{cur} {w}".strip()
+            if self.width(trial, f) <= max_w or not cur:
+                cur = trial
+            elif len(lines) == max_lines - 1:
+                cur = " ".join([cur] + words[i:])
+                break
+            else:
+                lines.append(cur)
+                cur = w
+        lines.append(cur)
+        return [clip(line) for line in lines]
+
+    def fit(self, s, box, size_max, size_min, bold, fill, max_lines=2, align="l", squash=True):
+        """Teks selalu masuk kotak: kecilkan font dulu, lalu bungkus, terakhir potong dengan '...'."""
+        x1, y1, x2, y2 = box
+        max_w = x2 - x1
+        s = " ".join(str(s).split()) if squash else str(s)
+        lines, size = None, size_max
+        while size >= size_min:
+            f = self.font(size, bold)
+            if self.width(s, f) <= max_w:
+                lines = [s]
+                break
+            size -= 2
+        if lines is None:
+            size = size_min
+            f = self.font(size, bold)
+            lines = self._wrap(s, f, max_w, max_lines)
+        lh = size * 1.2
+        top = (y1 + y2) / 2 - lh * len(lines) / 2 + lh / 2
+        x = {"l": x1, "c": (x1 + x2) / 2, "r": x2}[align]
+        for i, line in enumerate(lines):
+            self.text(x, top + i * lh, line, f, fill, align)
+
+    def to_png(self) -> bytes:
+        out = self.img.resize((self.w, self.h), Image.LANCZOS)
+        buf = io.BytesIO()
+        out.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
 
 
 def build_schedule_image(schedule: dict, sunday_date) -> bytes:
-    """Create a premium 1600 x 2000 dark-themed weekly schedule poster."""
-    scale = 2
-    width, height = 1600, 2000
-    img = Image.new("RGB", (width, height), (10, 18, 32))
-    draw = ImageDraw.Draw(img)
+    """Poster 1600 x 2000, tema gelap.
 
-    navy = (10, 18, 32)
-    panel = (24, 38, 58)
-    panel_alt = (29, 46, 68)
-    muted = (164, 181, 202)
-    white = (245, 248, 252)
-    gold = (250, 198, 71)
-    cyan = (56, 189, 248)
-    green = (52, 211, 153)
-    red = (248, 113, 113)
-    line = (53, 72, 96)
-
-    f_kicker = _get_font(24, True)
-    f_title = _get_font(68, True)
-    f_subtitle = _get_font(30)
-    f_stat = _get_font(54, True)
-    f_stat_label = _get_font(20, True)
-    f_day = _get_font(30, True)
-    f_badge = _get_font(17, True)
-    f_time = _get_font(18, True)
-    f_name = _get_font(27, True)
-    f_footer = _get_font(19)
-
+    Aturan layout (semua dijaga oleh kode):
+    - Margin luar 48 px, padding dalam kartu 36 px, jarak antar-kolom 28 px.
+    - Ukuran teks minimum 20 px; nama komandan 28-40 px (otomatis mengecil / dibungkus 2 baris).
+    - Setiap teks berada di kotak tetap, tidak ada teks yang bergantung pada posisi teks lain.
+    - Pakai hanya karakter Latin (tanpa emoji / simbol khusus) agar tidak muncul kotak kosong.
+    """
+    W, H, M = 1600, 2000, 48
+    c = {k: _rgb(v) for k, v in THEME.items()}
+    p = _Poster(W, H, c["bg"])
     end_date = sunday_date + timedelta(days=6)
-    period = f"{sunday_date.strftime('%d %b %Y').upper()}  —  {end_date.strftime('%d %b %Y').upper()}"
 
-    # Decorative header panel
-    draw.rounded_rectangle((48, 42, width - 48, 292), radius=34, fill=(20, 42, 70), outline=(54, 87, 125), width=2)
-    draw.text((92, 76), "🚂  ALLIANCE OPERATIONS", font=f_kicker, fill=gold)
-    draw.text((92, 118), "CONDUCTOR", font=f_title, fill=white)
-    draw.text((96, 202), "WEEKLY SCHEDULE", font=f_subtitle, fill=(205, 220, 239))
-    draw.text((width - 590, 220), period, font=_get_font(23, True), fill=gold)
+    # ---------- Header (48-236)
+    p.box((M, M, W - M, 236), 32, c["header"], c["border_hi"], 2)
+    hx, right_x = M + 44, W - M - 44
+    period = f"{sunday_date.strftime('%d %b %Y').upper()} \u2013 {end_date.strftime('%d %b %Y').upper()}"
+    f_plabel, f_period = p.font(22, True), p.font(32, True)
+    right_w = max(p.width("PERIOD", f_plabel), p.width(period, f_period))
+    p.text(right_x, 122, "PERIOD", f_plabel, c["muted"], "r")
+    p.text(right_x, 162, period, f_period, c["gold"], "r")
+    p.text(hx, 80, "ALLIANCE OPERATIONS", p.font(24, True), c["gold"])
+    p.fit("CONDUCTOR SCHEDULE", (hx, 106, right_x - right_w - 48, 162), 64, 48, True, c["text"], 1)
+    p.text(hx, 196, "Weekly departure roster", p.font(28), c["soft"])
 
-    # Summary metrics
-    metric_y1, metric_y2 = 326, 472
-    metric_gap = 20
-    metric_w = (width - 96 - metric_gap * 2) // 3
-    metrics = [("14", "UNIQUE CONDUCTORS"), ("07", "SCHEDULED DAYS"), ("02", "DAILY DEPARTURES")]
-    for i, (value, label) in enumerate(metrics):
-        x1 = 48 + i * (metric_w + metric_gap)
-        x2 = x1 + metric_w
-        draw.rounded_rectangle((x1, metric_y1, x2, metric_y2), radius=24, fill=panel, outline=line, width=2)
-        vb = draw.textbbox((0, 0), value, font=f_stat)
-        draw.text((x1 + (metric_w - (vb[2] - vb[0])) / 2, metric_y1 + 14), value, font=f_stat, fill=gold)
-        lb = draw.textbbox((0, 0), label, font=f_stat_label)
-        draw.text((x1 + (metric_w - (lb[2] - lb[0])) / 2, metric_y1 + 94), label, font=f_stat_label, fill=muted)
+    # ---------- Ringkasan (252-344)
+    my1, my2, gap = 252, 344, 20
+    mw = (W - 2 * M - 2 * gap) // 3
+    f_val, f_lab = p.font(48, True), p.font(22, True)
+    for i, (val, label) in enumerate(
+        [("14", "UNIQUE CONDUCTORS"), ("07", "SCHEDULED DAYS"), ("02", "DAILY DEPARTURES")]
+    ):
+        x1 = M + i * (mw + gap)
+        p.box((x1, my1, x1 + mw, my2), 22, c["panel"], c["border"], 2)
+        wv, wl = p.width(val, f_val), p.width(label, f_lab)
+        gx = x1 + (mw - (wv + 18 + wl)) / 2
+        p.text(gx, (my1 + my2) / 2, val, f_val, c["gold"])
+        p.text(gx + wv + 18, (my1 + my2) / 2, label, f_lab, c["muted"])
 
-    # Sunday special assignment card
-    sun_top, sun_bottom = 500, 746
-    draw.rounded_rectangle((48, sun_top, width - 48, sun_bottom), radius=28, fill=(59, 44, 20), outline=(153, 112, 37), width=3)
-    draw.text((84, sun_top + 24), f"★  SUNDAY  •  {(sunday_date).strftime('%d %B %Y').upper()}", font=f_day, fill=gold)
-    draw.text((84, sun_top + 91), "15:00–16:00 WIB  |  DOOM ELITE HUNTER", font=f_time, fill=(255, 224, 153))
-    _draw_wrapped_text(draw, schedule["Sunday"][0], (84, sun_top + 124), f_name, white, 650, max_lines=2)
-    draw.line((810, sun_top + 88, 810, sun_bottom - 28), fill=(153, 112, 37), width=2)
-    draw.text((858, sun_top + 91), "19:00–20:00 WIB  |  FARMING KING", font=f_time, fill=(255, 224, 153))
-    _draw_wrapped_text(draw, schedule["Sunday"][1], (858, sun_top + 124), f_name, white, 650, max_lines=2)
+    # ---------- Sunday (360-570)
+    sy1, sy2 = 360, 570
+    p.box((M, sy1, W - M, sy2), 28, c["gold_bg"], c["gold_deep"], 2)
+    f_sun = p.font(38, True)
+    p.text(84, sy1 + 40, "SUNDAY", f_sun, c["gold"])
+    p.text(84 + p.width("SUNDAY", f_sun) + 22, sy1 + 40, sunday_date.strftime("%d %B %Y"), p.font(28), c["soft"])
+    p.pill(W - 84, sy1 + 40, "SPECIAL ASSIGNMENT", c["gold"], c["gold_pill"], align="r")
+    p.vline(800, sy1 + 84, sy2 - 28, c["gold_deep"])
+    for x1, x2, n, role in [(84, 772, 1, "DOOM ELITE HUNTER"), (828, 1516, 2, "FARMING KING")]:
+        p.pair(x1, sy1 + 100, role, p.font(22, True), c["gold"], f"{dep_time(n)} WIB", p.font(22), c["soft"])
+        p.fit(schedule["Sunday"][n - 1], (x1, sy1 + 122, x2, sy2 - 20), 40, 28, True, c["text"], 2)
 
-    # Monday to Saturday: two departure columns per day
-    start_y = 772
-    card_h = 166
-    card_gap = 14
+    # ---------- Monday-Saturday (586-1814)
+    top, ch, cgap = 586, 193, 14
+    f_day, f_date = p.font(36, True), p.font(24)
+    f_lbl, f_time = p.font(22, True), p.font(22)
     for i, day in enumerate(DAYS[1:]):
-        y1 = start_y + i * (card_h + card_gap)
-        y2 = y1 + card_h
-        bg = panel if i % 2 == 0 else panel_alt
-        draw.rounded_rectangle((48, y1, width - 48, y2), radius=22, fill=bg, outline=line, width=2)
+        y1 = top + i * (ch + cgap)
+        y2 = y1 + ch
+        is_don = i < 3
+        p.box((M, y1, W - M, y2), 22, c["panel"] if i % 2 == 0 else c["panel_alt"], c["border"], 2)
 
-        day_date = sunday_date + timedelta(days=i + 1)
-        category = "TECHNOLOGY DONATION" if i < 3 else "ALLIANCE DUEL"
-        category_color = green if i < 3 else red
-        draw.text((82, y1 + 22), day.upper(), font=f_day, fill=white)
-        date_text = day_date.strftime("%d %B %Y")
-        draw.text((82, y1 + 66), date_text, font=f_footer, fill=muted)
+        # kolom kiri: hari, tanggal, kategori
+        p.text(84, y1 + 42, day.upper(), f_day, c["text"])
+        p.text(84, y1 + 88, (sunday_date + timedelta(days=i + 1)).strftime("%d %B %Y"), f_date, c["soft"])
+        p.pill(
+            84,
+            y1 + 142,
+            "TECHNOLOGY DONATION" if is_don else "ALLIANCE DUEL",
+            c["green"] if is_don else c["red"],
+            c["green_bg"] if is_don else c["red_bg"],
+        )
+        p.vline(428, y1 + 28, y2 - 28, c["border"])
 
-        badge_bbox = draw.textbbox((0, 0), category, font=f_badge)
-        badge_w = badge_bbox[2] - badge_bbox[0] + 34
-        badge_x = width - 82 - badge_w
-        draw.rounded_rectangle((badge_x, y1 + 22, badge_x + badge_w, y1 + 58), radius=16, fill=(31, 58, 61) if i < 3 else (67, 38, 45))
-        draw.text((badge_x + 17, y1 + 29), category, font=f_badge, fill=category_color)
+        # dua kolom keberangkatan
+        p.vline(986, y1 + 28, y2 - 28, c["border"])
+        for x1, x2, n, color in [(456, 958, 1, c["gold"]), (1014, 1516, 2, c["cyan"])]:
+            p.pair(x1, y1 + 48, f"DEPARTURE {n}", f_lbl, color, f"{dep_time(n)} WIB", f_time, c["soft"])
+            p.fit(schedule[day][n - 1], (x1, y1 + 76, x2, y2 - 22), 40, 28, True, c["text"], 2)
 
-        draw.line((width // 2, y1 + 76, width // 2, y2 - 18), fill=line, width=2)
-        left_x, right_x = 590, 1110
-        draw.text((left_x, y1 + 25), "15:00–16:00 WIB  •  DEPARTURE 1", font=f_time, fill=gold)
-        draw.text((right_x, y1 + 25), "19:00–20:00 WIB  •  DEPARTURE 2", font=f_time, fill=cyan)
-        _draw_wrapped_text(draw, schedule[day][0], (left_x, y1 + 70), f_name, white, 450, max_lines=2)
-        _draw_wrapped_text(draw, schedule[day][1], (right_x, y1 + 70), f_name, white, 420, max_lines=2)
+    # ---------- Footer: aturan singkat (1832-1952)
+    fy1, fy2 = 1832, 1952
+    p.box((M, fy1, W - M, fy2), 24, c["header"], c["border_hi"], 2)
+    p.text(W / 2, fy1 + 26, "RULES", p.font(22, True), c["gold"], "c")
+    rules = [
+        "Sun: Special Assignment   |   Mon\u2013Wed: Technology Donation   |   Thu\u2013Sat: Alliance Duel",
+        "One slot per conductor   |   14 unique conductors   |   All times in WIB",
+    ]
+    for k, line in enumerate(rules):
+        cy = fy1 + 60 + k * 32
+        p.fit(line, (M + 40, cy - 15, W - M - 40, cy + 15), 24, 20, False, c["soft"], 1, "c", squash=False)
 
-    # Footer and rules
-    footer_y = 1868
-    draw.rounded_rectangle((48, footer_y, width - 48, 1952), radius=20, fill=(20, 42, 70), outline=line, width=2)
-    footer_title = "ALLIANCE CONDUCTOR RULES"
-    tb = draw.textbbox((0, 0), footer_title, font=f_badge)
-    draw.text(((width - (tb[2] - tb[0])) / 2, footer_y + 12), footer_title, font=f_badge, fill=gold)
-    footer_text = "Mon–Wed: Technology Donation   •   Thu–Sat: Alliance Duel   •   14 unique assignments"
-    fb = draw.textbbox((0, 0), footer_text, font=f_footer)
-    draw.text(((width - (fb[2] - fb[0])) / 2, footer_y + 45), footer_text, font=f_footer, fill=muted)
+    return p.to_png()
 
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
-    buf.seek(0)
-    return buf.getvalue()
 
 # ==============================================================================
-# ANTARMUKA PENGGUNA STREAMLIT — DARK COMMAND CENTER
+# ANTARMUKA PENGGUNA STREAMLIT
 # ==============================================================================
 st.set_page_config(
     page_title="Conductor Auto-Scheduler",
@@ -596,50 +757,113 @@ st.set_page_config(
     layout="wide",
 )
 
-st.markdown(
+# Catatan: mode gelap sebaiknya dipaksa lewat .streamlit/config.toml (lihat file terlampir).
+# CSS di bawah adalah jaring pengaman agar teks tetap terbaca bila tema browser = terang.
+_CSS = Template(
     """
-    <style>
-    :root { --navy:#0b1424; --panel:#142238; --gold:#f5c451; --cyan:#38bdf8; }
-    .stApp { background: linear-gradient(145deg, #0b1424 0%, #101d31 55%, #0b1424 100%); }
-    [data-testid="stSidebar"] { background: #101b2d; border-right: 1px solid #263a55; }
-    [data-testid="stHeader"] { background: rgba(11,20,36,.82); }
-    h1, h2, h3 { letter-spacing: .2px; }
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+    :root {
+        --bg:$bg; --panel:$panel; --panel-alt:$panel_alt; --border:$border;
+        --text:$text; --soft:$soft; --muted:$muted;
+        --gold:$gold; --gold-deep:$gold_deep; --cyan:$cyan;
+    }
+    html, body, .stApp, .stApp button, .stApp input, .stApp textarea {
+        font-family: 'Inter', 'Segoe UI', Roboto, Arial, sans-serif;
+    }
+    .stApp { background: linear-gradient(145deg, $bg 0%, #101D31 55%, $bg 100%); color: var(--text); }
+    .block-container { padding-top: 2.4rem; max-width: 1280px; }
+    [data-testid="stSidebar"] { background: #101B2D; border-right: 1px solid var(--border); }
+    [data-testid="stHeader"] { background: rgba(11,20,36,.85); }
+
+    /* ---- teks (jaring pengaman kontras) ---- */
+    .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5 { color: var(--text) !important; letter-spacing: .2px; }
+    .stApp [data-testid="stMarkdownContainer"] p,
+    .stApp [data-testid="stMarkdownContainer"] li { color: var(--soft); }
+    .stApp [data-testid="stCaptionContainer"],
+    .stApp [data-testid="stCaptionContainer"] * { color: var(--muted) !important; font-size: 13px; }
+    .stApp [data-testid="stWidgetLabel"] p, .stApp label p { color: var(--soft) !important; }
+    .stApp input, .stApp textarea { color: var(--text) !important; -webkit-text-fill-color: var(--text); }
+    .stApp [data-baseweb="input"], .stApp [data-baseweb="base-input"],
+    .stApp [data-baseweb="select"] > div { background: #0F1B2E !important; border-color: var(--border) !important; }
+    .stApp [data-baseweb="select"] *, .stApp [data-testid="stCheckbox"] span { color: var(--text); }
+    div[data-baseweb="popover"] ul, div[data-baseweb="popover"] [role="listbox"] { background: #12213A !important; }
+    div[data-baseweb="popover"] li { color: var(--text) !important; }
+    [data-testid="stFileUploaderDropzone"] { background: #0F1B2E; border: 1px dashed #3C5A80; }
+    [data-testid="stFileUploaderDropzone"] * { color: var(--soft) !important; }
+    [data-testid="stExpander"] { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+    [data-testid="stExpander"] summary, [data-testid="stExpander"] summary * { color: var(--text) !important; }
+    div[data-testid="stAlert"] { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
+    div[data-testid="stAlert"] * { color: #E6EDF6 !important; }
+    [data-testid="stCode"] pre { background: #0F1B2E !important; color: #E6EDF6 !important;
+        font-size: 14px; line-height: 1.6; white-space: pre-wrap !important; }
+    hr { border-color: var(--border) !important; }
+
+    /* ---- komponen ---- */
     .hero {
         padding: 28px 32px; border-radius: 22px; margin-bottom: 18px;
-        background: linear-gradient(115deg, #183454 0%, #14243a 58%, #26354a 100%);
+        background: linear-gradient(115deg, #183454 0%, #14243A 58%, #26354A 100%);
         border: 1px solid #385474;
     }
-    .hero-kicker { color:#f5c451; font-size:12px; font-weight:800; letter-spacing:2px; }
-    .hero-title { color:#f8fafc; font-size:34px; font-weight:900; margin:4px 0 0 0; }
-    .hero-sub { color:#c3d2e4; font-size:14px; margin-top:4px; }
-    .section-kicker { color:#f5c451; font-size:11px; font-weight:800; letter-spacing:1.5px; }
+    .hero-kicker { color: var(--gold); font-size: 13px; font-weight: 800; letter-spacing: 2px; }
+    .hero-title { color: var(--text); font-size: 34px; font-weight: 800; line-height: 1.15; margin: 6px 0 0 0; }
+    .hero-sub { color: #D5E0EE; font-size: 15px; margin-top: 6px; }
+    .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 16px 20px; }
+    .kpi-label { color: #B6C4D6; font-size: 12px; font-weight: 700; letter-spacing: 1.2px; }
+    .kpi-value { color: var(--gold); font-size: 32px; font-weight: 800; line-height: 1.25; }
+    .kpi-sub { color: var(--muted); font-size: 13px; }
+    .section-kicker { color: var(--gold); font-size: 12px; font-weight: 800; letter-spacing: 1.5px; }
     .upload-card {
-        background:#142238; border:1px solid #2b405d; border-radius:18px;
-        padding:18px 20px 12px 20px; min-height:116px;
+        background: var(--panel); border: 1px solid var(--border); border-radius: 18px;
+        padding: 18px 20px 14px 20px; min-height: 112px; margin-bottom: 10px;
     }
-    .upload-card.donation { border-top:4px solid #34d399; }
-    .upload-card.duel { border-top:4px solid #fb7185; }
-    .small-muted { color:#9fb1c8; font-size:12px; }
+    .upload-card.donation { border-top: 4px solid var(--gold); }
+    .upload-card.duel { border-top: 4px solid var(--cyan); }
+    .upload-title { color: var(--text); font-size: 20px; font-weight: 700; margin: 4px 0 2px 0; }
+    .small-muted { color: var(--muted); font-size: 13px; }
+    .field-label { color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: 1.2px; margin-bottom: 6px; }
+    .rank { color: var(--text); font-size: 22px; font-weight: 800; line-height: 1.2; margin-bottom: 6px; }
+    .ocr-text { color: var(--text); font-size: 15px; font-weight: 600; word-break: break-word; padding-top: 6px; }
+    .row-sep { border: 0; border-top: 1px solid var(--border); margin: 10px 0 14px 0; opacity: .7; }
+    .pill {
+        display: inline-block; padding: 3px 10px; border-radius: 999px; border: 1px solid transparent;
+        font-size: 12px; font-weight: 700; letter-spacing: .6px; white-space: nowrap;
+    }
+    .pill.exact { color: #34D399; background: #0F2F2A; border-color: #1F5C4D; }
+    .pill.auto { color: #7DD3FC; background: #0F2A3D; border-color: #1F4D6E; }
+    .pill.review { color: #FCD34D; background: #3A2E14; border-color: #7A5F1F; }
+    .pill.not_in_db { color: #FDA4AF; background: #3B1C28; border-color: #7A3347; }
+    .legend { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 4px 0 14px 0; color: var(--muted); font-size: 13px; }
+    .legend span.t { margin-left: 8px; }
     div.stButton > button[kind="primary"] {
-        background:linear-gradient(90deg,#c99b35,#f5c451); color:#111827;
-        border:0; font-weight:800; min-height:46px;
+        background: linear-gradient(90deg, #C99B35, #F5C451); color: #111827;
+        border: 0; font-weight: 800; letter-spacing: .4px; min-height: 48px;
     }
-    div.stButton > button[kind="primary"]:hover { border:0; color:#111827; filter:brightness(1.06); }
-    div[data-testid="stMetric"] {
-        background:#142238; border:1px solid #2b405d; padding:14px 16px;
-        border-radius:16px;
-    }
-    div[data-testid="stMetricLabel"] { color:#aebed2; }
-    div[data-testid="stMetricValue"] { color:#f5c451; }
-    div[data-testid="stTabs"] button { font-weight:700; }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+    div.stButton > button[kind="primary"]:hover { border: 0; color: #111827; filter: brightness(1.06); }
+    div[data-testid="stMetric"] { background: var(--panel); border: 1px solid var(--border); padding: 14px 16px; border-radius: 16px; }
+    div[data-testid="stMetricLabel"] * { color: #B6C4D6 !important; }
+    div[data-testid="stMetricValue"] * { color: var(--gold) !important; }
+    div[data-testid="stTabs"] button { font-weight: 700; }
+    div[data-testid="stTabs"] button p { color: var(--soft) !important; font-size: 15px; }
+    div[data-testid="stTabs"] button[aria-selected="true"] p { color: var(--gold) !important; }
+    """
+).substitute(THEME)
+st.markdown(f"<style>{_CSS}</style>", unsafe_allow_html=True)
+
+# Streamlit baru memakai width="stretch"; versi lama memakai use_container_width=True.
+STRETCH = {"width": "stretch"} if "width" in inspect.signature(st.button).parameters else {"use_container_width": True}
+STATUS_LABEL = {"exact": "EXACT", "auto": "AUTO", "review": "REVIEW", "not_in_db": "NOT IN DB"}
+
+
+def kpi_card(label: str, value: str, sub: str) -> str:
+    return (
+        f'<div class="kpi"><div class="kpi-label">{label}</div>'
+        f'<div class="kpi-value">{value}</div><div class="kpi-sub">{sub}</div></div>'
+    )
+
 
 # ---------------- SIDEBAR: DATABASE ----------------
 with st.sidebar:
-    st.markdown("## ⚙️ DATABASE CONTROL")
+    st.markdown("### DATABASE CONTROL")
     st.caption("Commander master data source")
     sheet_url = st.text_input("Google Sheet CSV URL", value=DEFAULT_SHEET_URL)
     manual_col = st.text_input(
@@ -647,7 +871,7 @@ with st.sidebar:
         value="",
         placeholder="Auto-detect, e.g. Name",
     )
-    reload_db = st.button("🔄 Reload Commander Database", use_container_width=True)
+    reload_db = st.button("Reload Commander Database", **STRETCH)
 
     if reload_db:
         load_commander_database.clear()
@@ -667,13 +891,13 @@ with st.sidebar:
 
     st.divider()
     st.caption("CONDUCTOR AUTO-SCHEDULER")
-    st.caption("OCR • Verification • Weekly Allocation")
+    st.caption("OCR  |  Verification  |  Weekly Allocation")
 
 # ---------------- HERO ----------------
 st.markdown(
     """
     <div class="hero">
-      <div class="hero-kicker">🚂 ALLIANCE OPERATIONS CENTER</div>
+      <div class="hero-kicker">ALLIANCE OPERATIONS CENTER</div>
       <div class="hero-title">CONDUCTOR AUTO-SCHEDULER</div>
       <div class="hero-sub">Weekly commander management, ranking verification and departure scheduling.</div>
     </div>
@@ -681,9 +905,12 @@ st.markdown(
     unsafe_allow_html=True,
 )
 m1, m2, m3 = st.columns(3)
-m1.metric("WEEKLY SLOTS", "14", "Unique conductors")
-m2.metric("SCHEDULED DAYS", "7", "Sunday – Saturday")
-m3.metric("DAILY DEPARTURES", "2", "15:00 & 19:00 WIB")
+m1.markdown(kpi_card("WEEKLY SLOTS", "14", "Unique conductors"), unsafe_allow_html=True)
+m2.markdown(kpi_card("SCHEDULED DAYS", "7", "Sunday to Saturday"), unsafe_allow_html=True)
+m3.markdown(
+    kpi_card("DAILY DEPARTURES", "2", f"{DEPARTURES[1][0]} and {DEPARTURES[2][0]} WIB"),
+    unsafe_allow_html=True,
+)
 
 # ---------------- STEP 1: UPLOAD ----------------
 st.divider()
@@ -697,9 +924,9 @@ sort_files_by_name = st.checkbox(
 col_up1, col_up2 = st.columns(2, gap="large")
 with col_up1:
     st.markdown(
-        '<div class="upload-card donation"><div class="section-kicker">🏆 TECHNOLOGY DONATION</div>'
-        '<h3 style="margin:4px 0;color:#f8fafc;">Donation Ranking</h3>'
-        '<div class="small-muted">Commander ranking screenshots • PNG / JPG / WEBP</div></div>',
+        '<div class="upload-card donation"><div class="section-kicker">TECHNOLOGY DONATION</div>'
+        '<div class="upload-title">Donation Ranking</div>'
+        '<div class="small-muted">Commander ranking screenshots  |  PNG / JPG / WEBP</div></div>',
         unsafe_allow_html=True,
     )
     donation_files = st.file_uploader(
@@ -709,15 +936,15 @@ with col_up1:
         key="donation_uploader",
     )
     if donation_files:
-        st.caption(f"✓ {len(donation_files)} file(s) selected")
+        st.caption(f"{len(donation_files)} file(s) selected")
         with st.expander("View uploaded Donation files"):
             for f in donation_files:
-                st.write(f"📄 {f.name}")
+                st.write(f.name)
 with col_up2:
     st.markdown(
-        '<div class="upload-card duel"><div class="section-kicker">⚔️ ALLIANCE DUEL</div>'
-        '<h3 style="margin:4px 0;color:#f8fafc;">Alliance Duel Ranking</h3>'
-        '<div class="small-muted">Commander ranking screenshots • PNG / JPG / WEBP</div></div>',
+        '<div class="upload-card duel"><div class="section-kicker">ALLIANCE DUEL</div>'
+        '<div class="upload-title">Alliance Duel Ranking</div>'
+        '<div class="small-muted">Commander ranking screenshots  |  PNG / JPG / WEBP</div></div>',
         unsafe_allow_html=True,
     )
     duel_files = st.file_uploader(
@@ -727,12 +954,12 @@ with col_up2:
         key="duel_uploader",
     )
     if duel_files:
-        st.caption(f"✓ {len(duel_files)} file(s) selected")
+        st.caption(f"{len(duel_files)} file(s) selected")
         with st.expander("View uploaded Alliance Duel files"):
             for f in duel_files:
-                st.write(f"📄 {f.name}")
+                st.write(f.name)
 
-if st.button("🔍 RUN OCR & NAME VERIFICATION", type="primary", use_container_width=True):
+if st.button("RUN OCR & NAME VERIFICATION", type="primary", **STRETCH):
     if not commander_db:
         st.error("Commander database is not available. Check the sidebar settings.")
     elif not donation_files or not duel_files:
@@ -760,68 +987,78 @@ if st.button("🔍 RUN OCR & NAME VERIFICATION", type="primary", use_container_w
 if "donation_raw_entries" in st.session_state and "duel_raw_entries" in st.session_state:
     st.divider()
     st.markdown("### 2. OCR Verification & Name Correction")
-    st.caption(
-        "✅ EXACT: 100% match  •  🔄 AUTO: corrected automatically  •  "
-        "❓ REVIEW: confirmation required  •  ⚠️ NOT IN DB: no database match"
+    st.markdown(
+        '<div class="legend">'
+        '<div><span class="pill exact">EXACT</span><span class="t">100% match</span></div>'
+        '<div><span class="pill auto">AUTO</span><span class="t">corrected automatically</span></div>'
+        '<div><span class="pill review">REVIEW</span><span class="t">confirmation required</span></div>'
+        '<div><span class="pill not_in_db">NOT IN DB</span><span class="t">no database match</span></div>'
+        "</div>",
+        unsafe_allow_html=True,
     )
 
     def render_verification_panel(entries: list[dict], prefix: str, title: str):
         st.markdown(f"#### {title}")
         verified_list = []
-        icon_map = {"exact": "✅", "auto": "🔄", "review": "❓", "not_in_db": "⚠️"}
         for idx, item in enumerate(entries):
             status = item["status"]
             raw = item["ocr_name"]
             default_final = item["final_name"]
-            icon = icon_map.get(status, "•")
 
-            with st.container():
-                c1, c2, c3 = st.columns([1.0, 1.5, 2.5])
-                with c1:
-                    st.markdown(f"**#{item['rank']}** {icon}")
-                    st.caption(status.replace("_", " ").upper())
-                with c2:
-                    st.caption("OCR DETECTED")
-                    st.text(raw)
-                with c3:
-                    cand_names = [nm for _, nm in item.get("candidates", [])]
-                    options = list(dict.fromkeys([default_final] + cand_names + commander_db + ["[Enter Manually...]"]))
-                    selected_opt = st.selectbox(
-                        f"Final commander — Rank {item['rank']}",
-                        options=options,
-                        index=0,
-                        key=f"{prefix}_sel_{idx}",
-                    )
-                    if selected_opt == "[Enter Manually...]":
-                        final_val = st.text_input(
-                            f"Manual name — Rank {item['rank']}",
-                            value=raw,
-                            key=f"{prefix}_man_{idx}",
-                        ).strip()
-                    else:
-                        final_val = selected_opt
-                verified_list.append(
-                    {
-                        "rank": item["rank"],
-                        "ocr_name": raw,
-                        "final_name": final_val,
-                        "status": status,
-                    }
+            c1, c2, c3 = st.columns([0.9, 1.5, 2.6])
+            with c1:
+                st.markdown(
+                    f'<div class="field-label">RANK</div><div class="rank">#{item["rank"]}</div>'
+                    f'<span class="pill {status}">{STATUS_LABEL.get(status, status.upper())}</span>',
+                    unsafe_allow_html=True,
                 )
-            st.divider()
+            with c2:
+                st.markdown(
+                    f'<div class="field-label">OCR DETECTED</div><div class="ocr-text">{html.escape(raw)}</div>',
+                    unsafe_allow_html=True,
+                )
+            with c3:
+                st.markdown('<div class="field-label">FINAL COMMANDER</div>', unsafe_allow_html=True)
+                cand_names = [nm for _, nm in item.get("candidates", [])]
+                options = list(dict.fromkeys([default_final] + cand_names + commander_db + ["[Enter Manually...]"]))
+                selected_opt = st.selectbox(
+                    f"Final commander, rank {item['rank']}",
+                    options=options,
+                    index=0,
+                    key=f"{prefix}_sel_{idx}",
+                    label_visibility="collapsed",
+                )
+                if selected_opt == "[Enter Manually...]":
+                    final_val = st.text_input(
+                        f"Manual name, rank {item['rank']}",
+                        value=raw,
+                        key=f"{prefix}_man_{idx}",
+                        label_visibility="collapsed",
+                    ).strip()
+                else:
+                    final_val = selected_opt
+            verified_list.append(
+                {
+                    "rank": item["rank"],
+                    "ocr_name": raw,
+                    "final_name": final_val,
+                    "status": status,
+                }
+            )
+            st.markdown('<hr class="row-sep">', unsafe_allow_html=True)
         return dedup_entries(verified_list)
 
     col_v1, col_v2 = st.columns(2, gap="large")
     with col_v1:
         with st.container(border=True):
             donation_final_data = render_verification_panel(
-                st.session_state["donation_raw_entries"], "don", "🏆 Technology Donation Candidates"
+                st.session_state["donation_raw_entries"], "don", "Technology Donation Candidates"
             )
             st.metric("Unique Donation Candidates", len(donation_final_data))
     with col_v2:
         with st.container(border=True):
             duel_final_data = render_verification_panel(
-                st.session_state["duel_raw_entries"], "duel", "⚔️ Alliance Duel Candidates"
+                st.session_state["duel_raw_entries"], "duel", "Alliance Duel Candidates"
             )
             st.metric("Unique Duel Candidates", len(duel_final_data))
 
@@ -840,23 +1077,23 @@ if "donation_raw_entries" in st.session_state and "duel_raw_entries" in st.sessi
 
     db_options_sunday = [""] + commander_db + ["[Enter Manually...]"]
     with col_s2:
-        st.markdown("**👑 DEPARTURE 1**")
-        st.caption("Doom Elite Hunter • 15:00–16:00 WIB")
+        st.markdown('<div class="section-kicker">DEPARTURE 1</div>', unsafe_allow_html=True)
+        st.caption(f"Doom Elite Hunter  |  {dep_time(1)} WIB")
         doom_choice = st.selectbox("Doom Elite Hunter commander", options=db_options_sunday, key="doom_select")
         if doom_choice == "[Enter Manually...]":
             sunday_doom = st.text_input("Manual Doom Elite Hunter name").strip()
         else:
             sunday_doom = doom_choice.strip()
     with col_s3:
-        st.markdown("**👑 DEPARTURE 2**")
-        st.caption("Farming King • 19:00–20:00 WIB")
+        st.markdown('<div class="section-kicker">DEPARTURE 2</div>', unsafe_allow_html=True)
+        st.caption(f"Farming King  |  {dep_time(2)} WIB")
         farm_choice = st.selectbox("Farming King commander", options=db_options_sunday, key="farm_select")
         if farm_choice == "[Enter Manually...]":
             sunday_farming = st.text_input("Manual Farming King name").strip()
         else:
             sunday_farming = farm_choice.strip()
 
-    if st.button("🚂 GENERATE WEEKLY CONDUCTOR SCHEDULE", type="primary", use_container_width=True):
+    if st.button("GENERATE WEEKLY CONDUCTOR SCHEDULE", type="primary", **STRETCH):
         if not sunday_doom or not sunday_farming:
             st.error("Both Sunday special-assignment commanders are required.")
         elif sunday_doom.casefold() == sunday_farming.casefold():
@@ -889,22 +1126,23 @@ if "generated_result" in st.session_state:
     res = st.session_state["generated_result"]
     st.divider()
     st.markdown("### 4. Final Conductor Schedule")
-    st.caption("14 unique conductor assignments • 7 days • 2 departures per day")
+    st.caption("14 unique conductor assignments  |  7 days  |  2 departures per day")
 
     tab1, tab2, tab3, tab4 = st.tabs(
-        ["📋 WhatsApp Message", "🖼️ PNG Poster", "📊 Excel Schedule", "🔎 Selection Audit"]
+        ["WhatsApp Message", "PNG Poster", "Excel Schedule", "Selection Audit"]
     )
     with tab1:
-        st.caption("Copy the formatted message and share it with your alliance.")
+        st.caption("Text only, no emoji. Copy and paste into WhatsApp; *asterisks* display as bold.")
         st.code(res["wa_text"], language=None)
     with tab2:
-        st.image(res["img_bytes"], caption="Conductor Weekly Schedule — 1600 × 2000 PNG", use_container_width=True)
+        st.image(res["img_bytes"], caption="Conductor Weekly Schedule  |  1600 x 2000 PNG", **STRETCH)
+        st.caption("Tip: in WhatsApp, send the PNG as a Document to avoid image compression.")
         st.download_button(
-            label="⬇️ DOWNLOAD PNG POSTER",
+            label="DOWNLOAD PNG POSTER",
             data=res["img_bytes"],
             file_name=f"Conductor_Schedule_{res['sunday_str']}.png",
             mime="image/png",
-            use_container_width=True,
+            **STRETCH,
         )
     with tab3:
         sched_rows = []
@@ -915,17 +1153,17 @@ if "generated_result" in st.session_state:
                 {
                     "Day": day,
                     "Date": (s_date + timedelta(days=i)).strftime("%d/%m/%Y"),
-                    "Departure 1 (15:00–16:00 WIB)": d1,
-                    "Departure 2 (19:00–20:00 WIB)": d2,
+                    f"Departure 1 ({dep_time(1)} WIB)": d1,
+                    f"Departure 2 ({dep_time(2)} WIB)": d2,
                 }
             )
-        st.dataframe(pd.DataFrame(sched_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(sched_rows), **STRETCH, hide_index=True)
         st.download_button(
-            label="⬇️ DOWNLOAD EXCEL WORKBOOK",
+            label="DOWNLOAD EXCEL WORKBOOK",
             data=res["excel_bytes"],
             file_name=f"Conductor_Schedule_{res['sunday_str']}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+            **STRETCH,
         )
     with tab4:
-        st.dataframe(pd.DataFrame(res["audit"]), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(res["audit"]), **STRETCH, hide_index=True)
