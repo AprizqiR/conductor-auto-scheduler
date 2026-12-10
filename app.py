@@ -39,7 +39,7 @@ DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Satur
 DEPARTURES = {1: ("15:00", "16:00"), 2: ("19:00", "20:00")}
 
 
-def dep_time(n: int, sep: str = "\u2013") -> str:
+def dep_time(n: int, sep: str = "-") -> str:
     start, end = DEPARTURES[n]
     return f"{start}{sep}{end}"
 
@@ -670,7 +670,7 @@ def build_schedule_image(schedule: dict, sunday_date) -> bytes:
     # ---------- Header (48-236)
     p.box((M, M, W - M, 236), 32, c["header"], c["border_hi"], 2)
     hx, right_x = M + 44, W - M - 44
-    period = f"{sunday_date.strftime('%d %b %Y').upper()} \u2013 {end_date.strftime('%d %b %Y').upper()}"
+    period = f"{sunday_date.strftime('%d %b %Y').upper()} - {end_date.strftime('%d %b %Y').upper()}"
     f_plabel, f_period = p.font(22, True), p.font(32, True)
     right_w = max(p.width("PERIOD", f_plabel), p.width(period, f_period))
     p.text(right_x, 122, "PERIOD", f_plabel, c["muted"], "r")
@@ -738,7 +738,7 @@ def build_schedule_image(schedule: dict, sunday_date) -> bytes:
     p.box((M, fy1, W - M, fy2), 24, c["header"], c["border_hi"], 2)
     p.text(W / 2, fy1 + 26, "RULES", p.font(22, True), c["gold"], "c")
     rules = [
-        "Sun: Special Assignment   |   Mon\u2013Wed: Technology Donation   |   Thu\u2013Sat: Alliance Duel",
+        "Sun: Special Assignment   |   Mon-Wed: Technology Donation   |   Thu-Sat: Alliance Duel",
         "One slot per conductor   |   14 unique conductors   |   All times in WIB",
     ]
     for k, line in enumerate(rules):
@@ -782,18 +782,33 @@ _CSS = Template(
     .stApp [data-testid="stCaptionContainer"],
     .stApp [data-testid="stCaptionContainer"] * { color: var(--muted) !important; font-size: 13px; }
     .stApp [data-testid="stWidgetLabel"] p, .stApp label p { color: var(--soft) !important; }
-    .stApp input, .stApp textarea { color: var(--text) !important; -webkit-text-fill-color: var(--text); }
-    .stApp [data-baseweb="input"], .stApp [data-baseweb="base-input"],
-    .stApp [data-baseweb="select"] > div { background: #0F1B2E !important; border-color: var(--border) !important; }
-    .stApp [data-baseweb="select"] *, .stApp [data-testid="stCheckbox"] span { color: var(--text); }
+    .stApp input, .stApp textarea { color: var(--text) !important; -webkit-text-fill-color: var(--text) !important; }
+    /* Kolom pilihan & input: latar dan warna teks diset BERSAMA di semua lapisan agar nilai terpilih selalu terbaca */
+    .stApp [data-baseweb="select"] > div,
+    .stApp [data-baseweb="select"] > div > div,
+    .stApp [data-baseweb="select"] div[value],
+    .stApp [data-baseweb="input"],
+    .stApp [data-baseweb="input"] > div,
+    .stApp [data-baseweb="base-input"],
+    .stApp [data-baseweb="base-input"] input {
+        background-color: #0F1B2E !important; color: var(--text) !important; border-color: var(--border) !important;
+    }
+    .stApp [data-baseweb="select"] *, .stApp [data-baseweb="input"] * { color: var(--text) !important; }
+    .stApp [data-baseweb="select"] svg, .stApp [data-baseweb="input"] svg { fill: var(--soft) !important; }
+    .stApp [data-baseweb="select"] input::placeholder, .stApp input::placeholder { color: var(--muted) !important; opacity: 1; }
+    .stApp [data-testid="stCheckbox"] span { color: var(--text); }
     div[data-baseweb="popover"] ul, div[data-baseweb="popover"] [role="listbox"] { background: #12213A !important; }
-    div[data-baseweb="popover"] li { color: var(--text) !important; }
+    div[data-baseweb="popover"] li, div[data-baseweb="popover"] li * { color: var(--text) !important; background-color: transparent !important; }
+    div[data-baseweb="popover"] li:hover, div[data-baseweb="popover"] li[aria-selected="true"] { background-color: #1F3556 !important; }
     [data-testid="stFileUploaderDropzone"] { background: #0F1B2E; border: 1px dashed #3C5A80; }
     [data-testid="stFileUploaderDropzone"] * { color: var(--soft) !important; }
     [data-testid="stExpander"] { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
     [data-testid="stExpander"] summary, [data-testid="stExpander"] summary * { color: var(--text) !important; }
-    div[data-testid="stAlert"] { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
-    div[data-testid="stAlert"] * { color: #E6EDF6 !important; }
+    div[data-testid="stAlert"], div[data-testid="stAlert"] > div, div[data-testid="stAlertContainer"] {
+        background: var(--panel) !important; border-radius: 12px;
+    }
+    div[data-testid="stAlert"] { border: 1px solid var(--border); }
+    div[data-testid="stAlert"] *, div[data-testid="stAlertContainer"] * { color: #E6EDF6 !important; }
     [data-testid="stCode"] pre { background: #0F1B2E !important; color: #E6EDF6 !important;
         font-size: 14px; line-height: 1.6; white-space: pre-wrap !important; }
     hr { border-color: var(--border) !important; }
